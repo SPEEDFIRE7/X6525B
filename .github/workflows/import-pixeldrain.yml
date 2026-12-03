@@ -1,0 +1,120 @@
+name: Import Pixeldrain ZIP to repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch_name:
+        description: "Target branch (main will remain untouched)"
+        required: true
+        default: "X6525B-source"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: namespace-profile-speed
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Download Pixeldrain ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-all-errors \
+            "https://pixeldrain.com/api/file/QuEpaG7j?download" \
+            --output "$RUNNER_TEMP/X6525B-source.zip"
+          file "$RUNNER_TEMP/X6525B-source.zip"
+          python3 - <<'PY'
+          import zipfile, sys
+          p = "$RUNNER_TEMP/X6525B-source.zip"
+          if not zipfile.is_zipfile(p):
+              sys.exit("ERROR: Pixeldrain response is not a valid ZIP archive.")
+          print("ZIP archive verified.")
+          PY
+
+      - name: Safely extract ZIP into repository root
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/extracted"
+          python3 - <<'PY'
+          import os, stat, zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive = Path(os.environ["RUNNER_TEMP"]) / "X6525B-source.zip"
+          destination = Path(os.environ["RUNNER_TEMP"]) / "extracted"
+          with zipfile.ZipFile(archive) as z:
+              entries = []
+              for info in z.infolist():
+                  raw = info.filename.replace("\\", "/")
+                  path = PurePosixPath(raw)
+                  mode = info.external_attr >> 16
+                  if path.is_absolute() or ".." in path.parts:
+                      raise SystemExit(f"Unsafe ZIP path rejected: {raw}")
+                  if not path.parts or path.parts[0] in ("", "."):
+                      continue
+                  if path.parts[0] == "__MACOSX" or raw.endswith("/.DS_Store") or raw == ".DS_Store":
+                      continue
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symlink rejected: {raw}")
+                  entries.append((info, path))
+              if not entries:
+                  raise SystemExit("ZIP archive contains no usable files.")
+
+              # Flatten a single enclosing directory so source files land at repository root.
+              first_parts = {p.parts[0] for _, p in entries}
+              flatten = len(first_parts) == 1 and all(len(p.parts) > 1 for _, p in entries)
+              prefix = next(iter(first_parts)) if flatten else None
+
+              for info, path in entries:
+                  parts = path.parts[1:] if flatten else path.parts
+                  if not parts:
+                      continue
+                  target = destination.joinpath(*parts)
+                  if info.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                      continue
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(info) as src, target.open("wb") as dst:
+                      while chunk := src.read(1024 * 1024):
+                          dst.write(chunk)
+          print("Extraction completed safely.")
+          PY
+          cp -a "$RUNNER_TEMP/extracted/." "$GITHUB_WORKSPACE/"
+
+      - name: Commit and push source to requested branch
+        env:
+          BRANCH_INPUT: ${{ inputs.branch_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH="$(printf '%s' "$BRANCH_INPUT" | xargs)"
+          if [[ -z "$BRANCH" || ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ || "$BRANCH" == */ || "$BRANCH" == .* || "$BRANCH" == *..* ]]; then
+            echo "Invalid branch name: $BRANCH"
+            exit 1
+          fi
+
+          git config user.name "SPEEDFIRE7"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BRANCH"
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+          else
+            git checkout -B "$BRANCH"
+          fi
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "Import Pixeldrain source"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "Successfully pushed source to branch: $BRANCH"
