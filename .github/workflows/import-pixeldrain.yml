@@ -41,13 +41,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          rm -rf "$RUNNER_TEMP/extracted"
           mkdir -p "$RUNNER_TEMP/extracted"
           python3 - <<'PY'
-          import os, stat, zipfile
+          import os, shutil, stat, zipfile
           from pathlib import Path, PurePosixPath
 
           archive = Path(os.environ["RUNNER_TEMP"]) / "X6525B-source.zip"
           destination = Path(os.environ["RUNNER_TEMP"]) / "extracted"
+
+          def safe_link_target(link_path, link_target):
+              target = PurePosixPath(link_target)
+              if not link_target or target.is_absolute() or (target.parts and ":" in target.parts[0]):
+                  raise SystemExit(f"Unsafe symlink target rejected: {link_path} -> {link_target}")
+              stack = []
+              for part in (link_path.parent / target).parts:
+                  if part in ("", "."):
+                      continue
+                  if part == "..":
+                      if not stack:
+                          raise SystemExit(f"Symlink escapes extraction root: {link_path} -> {link_target}")
+                      stack.pop()
+                  else:
+                      stack.append(part)
+              return True
+
           with zipfile.ZipFile(archive) as z:
               entries = []
               for info in z.infolist():
@@ -62,31 +80,58 @@ jobs:
                       raise SystemExit(f"Git metadata is not allowed in source ZIP: {raw}")
                   if path.parts[0] == "__MACOSX" or raw.endswith("/.DS_Store") or raw == ".DS_Store":
                       continue
+
                   if stat.S_ISLNK(mode):
-                      raise SystemExit(f"Symlink rejected: {raw}")
-                  entries.append((info, path))
+                      link_target = z.read(info).decode("utf-8").rstrip("\x00")
+                      safe_link_target(path, link_target)
+                      kind = "symlink"
+                  elif info.is_dir() or stat.S_ISDIR(mode):
+                      kind, link_target = "directory", None
+                  elif mode == 0 or stat.S_ISREG(mode):
+                      kind, link_target = "file", None
+                  else:
+                      raise SystemExit(f"Unsupported special file rejected: {raw}")
+                  entries.append((info, path, kind, link_target))
+
               if not entries:
                   raise SystemExit("ZIP archive contains no usable files.")
 
               # Flatten a single enclosing directory, if the archive has one.
-              first_parts = {p.parts[0] for _, p in entries}
-              flatten = len(first_parts) == 1 and all(len(p.parts) > 1 for _, p in entries)
+              first_parts = {p.parts[0] for _, p, _, _ in entries}
+              flatten = len(first_parts) == 1 and all(len(p.parts) > 1 for _, p, _, _ in entries)
 
-              for info, path in entries:
+              prepared = []
+              for info, path, kind, link_target in entries:
                   parts = path.parts[1:] if flatten else path.parts
-                  if not parts:
-                      continue
-                  target = destination.joinpath(*parts)
-                  if info.is_dir():
-                      target.mkdir(parents=True, exist_ok=True)
-                      continue
-                  target.parent.mkdir(parents=True, exist_ok=True)
-                  with z.open(info) as src, target.open("wb") as dst:
-                      while chunk := src.read(1024 * 1024):
-                          dst.write(chunk)
-          print("Extraction completed safely.")
-          PY
+                  if parts:
+                      prepared.append((info, PurePosixPath(*parts), kind, link_target))
 
+              symlinks = [(info, path, target) for info, path, kind, target in prepared if kind == "symlink"]
+              all_paths = [path for _, path, _, _ in prepared]
+              for _, link_path, _ in symlinks:
+                  if any(other != link_path and other.parts[:len(link_path.parts)] == link_path.parts for other in all_paths):
+                      raise SystemExit(f"Symlink cannot be a parent of another archive entry: {link_path}")
+
+              # Extract normal files and directories first; create symlinks last so
+              # archive entries can never write through a symlink.
+              for info, path, kind, _ in prepared:
+                  target = destination.joinpath(*path.parts)
+                  if kind == "symlink":
+                      continue
+                  if kind == "directory":
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with z.open(info) as src, target.open("wb") as dst:
+                          shutil.copyfileobj(src, dst, length=1024 * 1024)
+
+              for _, path, link_target in symlinks:
+                  target = destination.joinpath(*path.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  os.symlink(link_target, target)
+
+          print(f"Extraction completed safely, including {len(symlinks)} validated symlink(s).")
+          PY
       - name: Commit and push source to requested branch
         env:
           BRANCH_INPUT: ${{ inputs.branch_name }}
